@@ -48,6 +48,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
 API_BASE = os.environ.get("CT_API_URL") or os.environ.get(
     "PREDICTED_API_URL", "https://api.predicted.gg")
@@ -105,6 +106,36 @@ def fnum(value, default=None):
         return default
 
 
+def _dec(value):
+    return Decimal(str(value))
+
+
+def floor_to_increment(value, increment):
+    """Largest multiple of increment that is <= value (Decimal)."""
+    inc = _dec(increment)
+    if inc <= 0:
+        inc = Decimal("0.01")
+    steps = (_dec(value) / inc).to_integral_value(rounding=ROUND_FLOOR)
+    return steps * inc
+
+
+def ceil_to_increment(value, increment):
+    """Smallest multiple of increment that is >= value (Decimal)."""
+    inc = _dec(increment)
+    if inc <= 0:
+        inc = Decimal("0.01")
+    steps = (_dec(value) / inc).to_integral_value(rounding=ROUND_CEILING)
+    return steps * inc
+
+
+def fmt_decimal(value):
+    """Exact decimal string without redundant trailing zeros."""
+    dec = _dec(value)
+    if dec == 0:
+        return "0"
+    return format(dec.normalize(), "f")
+
+
 def atomic_write_json(path, obj):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -145,7 +176,9 @@ class Api:
             except urllib.error.HTTPError as exc:
                 raw = exc.read() if hasattr(exc, "read") else b""
                 return exc.code, self._parse(raw)
-            except (http.client.IncompleteRead, urllib.error.URLError,
+            except (http.client.IncompleteRead,
+                    http.client.RemoteDisconnected,
+                    urllib.error.URLError,
                     TimeoutError, ConnectionError, OSError) as exc:
                 last_err = exc
                 partial = getattr(exc, "partial", None)
@@ -237,6 +270,9 @@ class Bot:
         self.heartbeat_path = os.path.join(self.state_dir, "heartbeat.json")
         self.state = self._load_state()
         self.orders_sent = int(self.state.get("orders_sent", 0))
+        # (symbol, side, price) rejected in the current tick: never
+        # re-send the same price for the same symbol within one tick.
+        self.rejected_this_tick = set()
 
     def _load_state(self):
         try:
@@ -410,6 +446,17 @@ class Bot:
             side = str(inst.get("outcome_side") or "").lower()
             if side not in ("yes", "no"):
                 continue
+            # Seed the increment cache from the universe listing when
+            # present; place() still verifies via single lookup for
+            # symbols not covered here.
+            price_inc = inst.get("price_increment")
+            qty_inc = inst.get("qty_increment")
+            if (inst.get("symbol") and fnum(price_inc, 0) > 0
+                    and fnum(qty_inc, 0) > 0):
+                cache = self.state.setdefault("instrument_increments", {})
+                cache[inst["symbol"]] = {
+                    "price_increment": str(price_inc),
+                    "qty_increment": str(qty_inc)}
             market = by_question.get(
                 str(inst.get("name") or "").strip().lower())
             if market is None:
@@ -475,29 +522,85 @@ class Bot:
         self.save_state()  # persist before sending: ids never repeat
         return "mf1.%s.%d" % (self.commit8, counter)
 
+    def instrument_increments(self, symbol):
+        """(price_increment, qty_increment) for a symbol, as strings.
+
+        Cached in state after a successful lookup. On any lookup
+        failure fall back to conservative 0.01/0.01 (never send an
+        unrounded price); the fallback is not cached, so the next
+        order retries the lookup.
+        """
+        cache = self.state.setdefault("instrument_increments", {})
+        cached = cache.get(symbol)
+        if isinstance(cached, dict):
+            price_inc = cached.get("price_increment")
+            qty_inc = cached.get("qty_increment")
+            if price_inc and qty_inc:
+                return str(price_inc), str(qty_inc)
+        path = "/v1/instruments/" + urllib.parse.quote(str(symbol),
+                                                       safe="")
+        status, body = self.api.get(path, retries=3)
+        inst = body if isinstance(body, dict) else None
+        if inst is not None and isinstance(inst.get("instrument"), dict):
+            inst = inst["instrument"]
+        if status == 200 and isinstance(inst, dict):
+            price_inc = inst.get("price_increment")
+            qty_inc = inst.get("qty_increment")
+            if fnum(price_inc, 0) > 0 and fnum(qty_inc, 0) > 0:
+                cache[symbol] = {"price_increment": str(price_inc),
+                                 "qty_increment": str(qty_inc)}
+                self.save_state()
+                return str(price_inc), str(qty_inc)
+        log("increments lookup failed for %s status=%s; "
+            "using conservative 0.01/0.01" % (symbol, status))
+        return "0.01", "0.01"
+
     def place(self, symbol, side, qty, limit_price, note):
-        qty = round(qty + 1e-9, 2)
-        limit_price = round(limit_price + 1e-9, 3)
-        if qty <= 0 or not (0 < limit_price < 1):
+        # Round to the instrument's own increments before sending:
+        # some contracts use price_increment=0.01 and refuse 3-decimal
+        # limits (422 order_refused price_increment). Buys round down
+        # (never above target), sells round up (never below target),
+        # qty always rounds down.
+        price_inc, qty_inc = self.instrument_increments(symbol)
+        qty_dec = floor_to_increment(qty, qty_inc)
+        if side == "sell":
+            price_dec = ceil_to_increment(limit_price, price_inc)
+            if price_dec >= 1:
+                price_dec = Decimal(1) - _dec(price_inc)
+        else:
+            price_dec = floor_to_increment(limit_price, price_inc)
+        if qty_dec <= 0 or not (0 < price_dec < 1):
+            log("skip %s %s: rounded qty=%s price=%s out of range"
+                % (side, symbol, fmt_decimal(qty_dec),
+                   fmt_decimal(price_dec)))
+            return False
+        qty_str = fmt_decimal(qty_dec)
+        price_str = fmt_decimal(price_dec)
+        reject_key = (symbol, side, price_str)
+        if reject_key in self.rejected_this_tick:
+            log("skip %s %s @%s: already rejected this tick"
+                % (side, symbol, price_str))
             return False
         client_order_id = self.next_client_order_id()
         payload = {"symbol": symbol, "asset_class": "prediction",
                    "side": side, "type": "limit",
-                   "qty": ("%.2f" % qty).rstrip("0").rstrip("."),
-                   "limit_price": "%.3f" % limit_price,
+                   "qty": qty_str,
+                   "limit_price": price_str,
                    "time_in_force": "gtc",
                    "client_order_id": client_order_id}
-        log("%s %s %s qty=%s limit=%.3f (%s)"
+        log("%s %s %s qty=%s limit=%s inc=%s/%s (%s)"
             % ("DRY" if self.dry_run else "ORDER", side, symbol,
-               payload["qty"], limit_price, note))
+               qty_str, price_str, price_inc, qty_inc, note))
         accepted = self.api.post_order(payload)
         if accepted:
             self.orders_sent += 1
             meta = self.state.setdefault("order_meta", {})
             meta[client_order_id] = {"symbol": symbol, "side": side,
-                                     "price": limit_price,
+                                     "price": float(price_dec),
                                      "ts": iso_z(now_utc())}
             self.save_state()
+        else:
+            self.rejected_this_tick.add(reject_key)
         return accepted
 
     def open_orders(self):
@@ -548,6 +651,7 @@ class Bot:
 
     # ---- one tick --------------------------------------------------------
     def tick(self):
+        self.rejected_this_tick = set()
         account, positions = self.read_account_positions()
         if account is None:
             self.heartbeat(None, 0, "account/positions unreadable, waiting")
